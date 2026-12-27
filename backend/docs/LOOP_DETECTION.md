@@ -81,6 +81,8 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    segments and repeated separators are ignored, and consecutive `**`
    segments count as one. The root-only `./*.py` and a different extension
    such as `*.yaml` each count separately.
+   For `glob`, enabling `include_dirs` searches directories as well as files,
+   so previous file-only results do not count against that search.
    Changing only `max_results` keeps the same search scope. Repeated errors
    such as an invalid regex still count across filters.
 

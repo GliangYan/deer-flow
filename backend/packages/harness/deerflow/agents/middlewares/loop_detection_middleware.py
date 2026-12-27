@@ -87,6 +87,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
+from pydantic import TypeAdapter, ValidationError
 
 from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.audit_context import (
@@ -133,6 +134,7 @@ _OPEN_ENDED_READ = "end"
 _UI_NARRATION_TOOLS = frozenset({"bash", "ls", "glob", "grep"})
 _FILE_WRITE_TOOLS = frozenset({"write_file", "str_replace"})
 _BASH_TOOL_NAMES = frozenset({"bash", "bash_tool"})
+_GLOB_INCLUDE_DIRS = TypeAdapter(bool)
 _JITTER_TRACKED_TOOLS = frozenset({"web_search", "web_fetch", "bash", "bash_tool", "grep", "glob"})
 _ERROR_RESULT_HASH = "error"
 
@@ -493,6 +495,13 @@ def _grep_glob_key(pattern: str) -> str:
 def _search_jitter_key(call: dict, tokens: frozenset[str], history: Sequence[_CallObservation]) -> str | None:
     """Compare retries within the same search filters, preserving CJK query grouping."""
     args, _ = _normalize_tool_call_args(call.get("args", {}))
+    if call.get("name") == "glob":
+        # Match the tool's boolean coercion before the pending call is validated.
+        try:
+            include_dirs = _GLOB_INCLUDE_DIRS.validate_python(args.get("include_dirs", False))
+        except ValidationError:
+            return None
+        return "glob:dirs" if include_dirs else "glob:files"
     if call.get("name") == "grep":
         # Different file sets can produce identical empty results under one root.
         glob = args.get("glob")
@@ -575,7 +584,7 @@ class _CallObservation:
             return False
         if tool == "web_search" and not self.is_error:
             return self.search_key == current.search_key
-        if tool == "grep" and not self.is_error and self.search_key != current.search_key:
+        if tool in {"grep", "glob"} and not self.is_error and self.search_key != current.search_key:
             return False
         return _compatible_identifiers(prior, tokens)
 
@@ -1463,7 +1472,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 tool_names=tool_names_tuple,
                 jitter_feature=feature,
                 target_signature=_extract_target_signature(tool_calls),
-                search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] in {"web_search", "grep"} else None,
+                search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] in {"web_search", "grep", "glob"} else None,
             )
             history.append(observation)
             if len(history) > self.window_size:

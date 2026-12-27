@@ -2756,6 +2756,46 @@ class TestStagnationCycleAndJitterDetection:
         ],
     )
     def test_grep_jitter_distinguishes_file_filters(self, tmp_path, monkeypatch, pattern, globs, stop_reason, expected_warnings):
+        from deerflow.sandbox import tools
+
+        responses = []
+        for i, glob in enumerate(globs or ("**/*.py",) * 5, 1):
+            args = {"path": "/mnt/user-data/workspace", "pattern": pattern, "glob": glob}
+            if globs is None:
+                args["max_results"] = i
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"grep-{i}", "name": "grep", "args": args}]))
+        results, reason, warnings = self._run_sandbox_search(tmp_path, monkeypatch, tools.grep_tool, responses)
+        assert reason == stop_reason
+        assert warnings == expected_warnings
+        if stop_reason is None:
+            assert len(results) == 5
+            assert "RETRY_DELAY: 30" in results[-1]
+        else:
+            assert len(results) == 4
+
+    @pytest.mark.parametrize("include_dirs", [False, True, "false", "true"])
+    def test_glob_jitter_counts_only_same_directory_scope(self, tmp_path, monkeypatch, include_dirs):
+        from deerflow.sandbox import tools
+
+        responses = []
+        for i in range(1, 6):
+            args = {"path": "/mnt/user-data/workspace", "pattern": "**/src", "max_results": i}
+            if i == 5:
+                args["include_dirs"] = include_dirs
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"glob-{i}", "name": "glob", "args": args}]))
+
+        results, reason, warnings = self._run_sandbox_search(tmp_path, monkeypatch, tools.glob_tool, responses)
+        assert warnings == [3]
+        assert results[:4] == ["No files matched under /mnt/user-data/workspace"] * 4
+        if include_dirs in (True, "true"):
+            assert reason is None
+            assert "/mnt/user-data/workspace/src" in results[4]
+        else:
+            assert reason == "loop_capped"
+            assert len(results) == 4
+
+    @staticmethod
+    def _run_sandbox_search(tmp_path, monkeypatch, tool, responses):
         from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
         from deerflow.agents.thread_state import ThreadState
         from deerflow.sandbox import tools
@@ -2765,32 +2805,20 @@ class TestStagnationCycleAndJitterDetection:
         (tmp_path / "src" / "settings.yaml").write_text("RETRY_DELAY: 30\n", encoding="utf-8", newline="\n")
         sandbox = LocalSandbox("local")
         monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda runtime: sandbox)
-        responses = []
-        for i, glob in enumerate(globs or ("**/*.py",) * 5, 1):
-            args = {"path": "/mnt/user-data/workspace", "pattern": pattern, "glob": glob}
-            if globs is None:
-                args["max_results"] = i
-            responses.append(AIMessage(content="", tool_calls=[{"id": f"grep-{i}", "name": "grep", "args": args}]))
         model = _CapturingFakeMessagesListChatModel(responses=[*responses, AIMessage(content="Done.")])
         mw = LoopDetectionMiddleware()
-        graph = create_agent(model=model, tools=[tools.grep_tool], middleware=[ToolErrorHandlingMiddleware(), mw], state_schema=ThreadState)
+        graph = create_agent(model=model, tools=[tool], middleware=[ToolErrorHandlingMiddleware(), mw], state_schema=ThreadState)
         state = {
-            "messages": [("user", "Find the retry delay.")],
+            "messages": [("user", "Search the workspace.")],
             "sandbox": {"sandbox_id": "local"},
             "thread_data": {"workspace_path": str(tmp_path)},
             "thread_directories_created": True,
         }
-        result = graph.invoke(state, context={"thread_id": "grep-t", "run_id": "grep-r"})
+        result = graph.invoke(state, context={"thread_id": "search-t", "run_id": "search-r"})
 
         results = [m.content for m in result["messages"] if isinstance(m, ToolMessage)]
         warnings = [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)]
-        assert mw.consume_stop_reason("grep-r") == stop_reason
-        assert warnings == expected_warnings
-        if stop_reason is None:
-            assert len(results) == 5
-            assert "RETRY_DELAY: 30" in results[-1]
-        else:
-            assert len(results) == 4
+        return results, mw.consume_stop_reason("search-r"), warnings
 
     def test_distinct_cjk_grep_patterns_in_same_dir_do_not_trigger_jitter(self):
         from deerflow.agents.middlewares.loop_detection_middleware import (
